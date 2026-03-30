@@ -1,0 +1,34 @@
+# Git
+.git
+.gitignore
+
+# Python
+__pycache__
+*.pyc
+*.pyo
+.mypy_cache
+.pytest_cache
+.coverage
+htmlcov
+
+# Environment
+.env
+.env.prod
+.env.local
+
+# Docker
+docker-compose*.yml
+Dockerfile.dev
+
+# IDE
+.vscode
+.idea
+*.swp
+
+# Docs
+docs/
+*.md
+LICENSE
+
+# Tests (optional: include if you want to test in container)
+# tests/
