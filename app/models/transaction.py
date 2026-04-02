@@ -112,6 +112,16 @@ class Transaction(Base):
     bank_reference: Mapped[str | None] = mapped_column(String(100), nullable=True)
     bank_balance: Mapped[float | None] = mapped_column(Numeric(18, 2), nullable=True)
 
+    # ─── Tax Estimate (tính ngay khi tạo, trước khi confirm) ──
+    # Chỉ áp dụng cho giao dịch THU (income)
+    estimated_vat: Mapped[float | None] = mapped_column(Numeric(18, 2), nullable=True)
+    estimated_pit: Mapped[float | None] = mapped_column(Numeric(18, 2), nullable=True)
+    estimated_tax_total: Mapped[float | None] = mapped_column(Numeric(18, 2), nullable=True)
+    # Snapshot rule đã dùng để tính estimate (để audit)
+    tax_rule_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("tax_rules.id", ondelete="SET NULL"), nullable=True
+    )
+
     # ─── Raw data preservation (for bank imports) ────
     raw_description: Mapped[str | None] = mapped_column(Text, nullable=True)
     raw_data: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON string

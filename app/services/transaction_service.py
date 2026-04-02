@@ -1,10 +1,8 @@
 """
-╔══════════════════════════════════════════════════════════════╗
-║  TRANSACTION SERVICE — Full lifecycle management            ║
-║  ─────────────────────────────────────────────               ║
-║  Pipeline: raw → normalized → classified → confirmed → booked║
-║  Triggers: tax calculation + ledger generation on confirm   ║
-╚══════════════════════════════════════════════════════════════╝
+Transaction Service — Full lifecycle management.
+
+Pipeline: raw → normalized → classified → confirmed → booked
+Triggers: tax calculation + ledger generation on confirm.
 """
 import json
 from datetime import datetime, timezone
@@ -19,11 +17,12 @@ from app.models.transaction import (
     TransactionCategory, TransactionSource, PaymentMethod, VALID_TRANSITIONS,
 )
 from app.models.audit_log import AuditLog
+from app.models.business_profile import BusinessProfile
 from app.schemas.transaction import (
     TransactionCreate, TransactionUpdate, TransactionClassify,
     TransactionFilter, TransactionResponse, TransactionSummary,
 )
-from app.services.tax_engine import TaxEngine
+from app.services.tax_engine import TaxEngineService
 from app.services.ledger_service import LedgerService
 from app.core.exceptions import (
     NotFoundException, InvalidTransactionStateException, BadRequestException,
@@ -37,30 +36,39 @@ class TransactionService:
     # ─── CREATE: Manual Transaction ──────────────────────────
 
     async def create_transaction(
-        self, user_id: str, data: TransactionCreate
+        self, user_id: str, data: TransactionCreate, source: str = "manual"
     ) -> Transaction:
         """
-        Create a manual transaction.
+        Create a manual or OCR transaction.
         Manual transactions start at 'classified' state (user already categorized).
+        OCR transactions start at 'classified' state too (AI already categorized).
         """
         # Map Flutter category to classification
         category = self._map_category(data.type, data.category_label)
+
+        # Determine transaction source
+        source_enum = TransactionSource(source) if source in [s.value for s in TransactionSource] else TransactionSource.MANUAL
 
         tx = Transaction(
             user_id=user_id,
             description=data.description,
             amount=data.amount,
             type=TransactionType(data.type.value),
-            status=TransactionStatus.CLASSIFIED,  # Manual = already classified
+            status=TransactionStatus.CLASSIFIED,  # Manual/OCR = already classified
             category=category,
             category_label=data.category_label,
-            source=TransactionSource.MANUAL,
+            source=source_enum,
             payment_method=PaymentMethod(data.payment_method.value),
             transaction_date=data.transaction_date,
             note=data.note,
             receipt_url=data.receipt_url,
             bank_account_id=data.bank_account_id,
         )
+
+        # ── Auto Tax Estimate cho giao dịch THU ─────────────────────────
+        if data.type.value == "income":
+            await self._apply_tax_estimate(tx, user_id)
+
         self.db.add(tx)
 
         # Audit
@@ -68,7 +76,7 @@ class TransactionService:
                           new_value=json.dumps({"amount": data.amount, "type": data.type.value}))
 
         await self.db.flush()
-        logger.info(f"Transaction created: {tx.id} ({data.description[:50]})")
+        logger.info(f"Transaction created: {tx.id} ({data.description[:50]}) | tax_estimate={tx.estimated_tax_total}")
         return tx
 
     # ─── READ: List with filters ─────────────────────────────
@@ -195,10 +203,10 @@ class TransactionService:
         """
         Confirm classified transactions → triggers:
         1. Status → CONFIRMED
-        2. Tax calculation via TaxEngine
+        2. Tax calculation via TaxEngineService
         3. Ledger entry generation via LedgerService
         """
-        tax_engine = TaxEngine(self.db)
+        tax_engine = TaxEngineService(self.db)
         ledger_service = LedgerService(self.db)
         confirmed = []
 
@@ -307,3 +315,32 @@ class TransactionService:
             resource_id=resource_id, old_value=old_value, new_value=new_value,
         )
         self.db.add(log)
+
+    async def _apply_tax_estimate(self, tx: Transaction, user_id: str) -> None:
+        """
+        Tự động tính thuế ước tính cho giao dịch THU.
+        Đọc BusinessProfile.active_tax_rule để biết VAT rate và PIT rate.
+        Chỉ áp dụng nếu user đã hoàn thành onboarding (có BusinessProfile).
+        """
+        try:
+            from sqlalchemy import select as sa_select
+            result = await self.db.execute(
+                sa_select(BusinessProfile).where(BusinessProfile.user_id == user_id)
+            )
+            profile = result.scalar_one_or_none()
+
+            if not profile or not profile.active_tax_rule:
+                # User chưa setup profile → bỏ qua estimate
+                return
+
+            rule = profile.active_tax_rule
+            amount = float(tx.amount)
+
+            tx.estimated_vat = round(amount * float(rule.vat_rate), 2)
+            tx.estimated_pit = round(amount * float(rule.pit_rate), 2)
+            tx.estimated_tax_total = round(tx.estimated_vat + tx.estimated_pit, 2)
+            tx.tax_rule_id = rule.id
+
+        except Exception as e:
+            # Lỗi estimate không được làm fail cả transaction
+            logger.warning(f"Tax estimate failed for user={user_id}: {e}")

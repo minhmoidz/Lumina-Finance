@@ -1,14 +1,7 @@
 """
-╔══════════════════════════════════════════════════════════════╗
-║  BANK WEBHOOK SERVICE — Auto Bank Transaction Pipeline     ║
-║  ──────────────────────────────────────────────────────     ║
-║  Hỗ trợ: Casso, Sepay, hoặc Custom Webhook                ║
-║                                                             ║
-║  Flow:                                                      ║
-║  Bank Transaction → Casso/Sepay → Webhook POST →           ║
-║  → Normalize → Classify → Auto-confirm (optional) →       ║
-║  → Tax Calc → Ledger Entry → Push Notification             ║
-╚══════════════════════════════════════════════════════════════╝
+Bank Webhook Service — Auto-process bank transactions from Casso/Sepay webhooks.
+
+Flow: Bank → Casso/Sepay → Webhook POST → Normalize → Classify → Create Transaction
 """
 import hashlib
 import hmac
@@ -24,47 +17,29 @@ from app.core.config import get_settings
 from app.models.transaction import Transaction as TransactionModel
 from app.models.bank_account import BankAccount
 from app.models.audit_log import AuditLog
+from app.services.classification_service import ClassificationService
 
 settings = get_settings()
+_classifier = ClassificationService()
 
 
 class BankWebhookService:
     """
-    Processes incoming webhook data from bank notification services
-    (Casso, Sepay) and converts them into Lumina Finance transactions.
+    Processes incoming webhook data from Casso/Sepay
+    and converts them into RevTax transactions.
     """
 
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    # ═══════════════════════════════════════════════════════════
-    #  CASSO WEBHOOK
-    # ═══════════════════════════════════════════════════════════
+    # ── Casso Webhook ─────────────────────────────────────────────
 
     async def process_casso_webhook(self, payload: dict, user_id: str) -> list[dict]:
         """
         Process Casso webhook payload.
 
-        Casso format:
-        {
-            "error": 0,
-            "data": [
-                {
-                    "id": 123456,
-                    "tid": "FT24298...",
-                    "description": "NGUYEN VAN A chuyen tien",
-                    "amount": 2500000,
-                    "cusum_balance": 50000000,
-                    "when": "2024-10-24 14:30:00",
-                    "bank_sub_acc_id": "0012345678",
-                    "subAccId": "VCB-0012345678",
-                    "bankName": "Vietcombank",
-                    "bankAbbreviation": "VCB",
-                    "virtualAccount": "",
-                    "virtualAccountName": ""
-                }
-            ]
-        }
+        Casso gửi batch (nhiều giao dịch cùng lúc), format:
+        {"error": 0, "data": [{"id", "tid", "description", "amount", "when", "bank_sub_acc_id", ...}]}
         """
         results = []
         transactions = payload.get("data", [])
@@ -96,32 +71,15 @@ class BankWebhookService:
 
         return results
 
-    # ═══════════════════════════════════════════════════════════
-    #  SEPAY WEBHOOK
-    # ═══════════════════════════════════════════════════════════
+    # ── Sepay Webhook ─────────────────────────────────────────────
 
     async def process_sepay_webhook(self, payload: dict, user_id: str) -> list[dict]:
         """
         Process Sepay webhook payload.
 
-        Sepay format:
-        {
-            "id": 93604,
-            "gateway": "VCB - COMPANY",
-            "transactionDate": "2024-10-24 14:30:00",
-            "accountNumber": "00123456789",
-            "subAccount": null,
-            "transferType": "in",
-            "transferAmount": 2500000,
-            "accumulated": 50000000,
-            "code": "DH123456",
-            "content": "NGUYEN VAN A chuyen tien",
-            "referenceCode": "FT24298...",
-            "description": "NGUYEN VAN A chuyen tien DH123456"
-        }
+        Sepay gửi từng giao dịch riêng lẻ, format:
+        {"id", "gateway", "transactionDate", "accountNumber", "transferType", "transferAmount", ...}
         """
-        results = []
-
         try:
             is_income = payload.get("transferType") == "in"
             result = await self._create_transaction_from_bank(
@@ -139,16 +97,12 @@ class BankWebhookService:
                 balance_after=payload.get("accumulated"),
                 payment_code=payload.get("code"),
             )
-            results.append(result)
+            return [result]
         except Exception as e:
             logger.error(f"Sepay tx processing error: {e}")
-            results.append({"error": str(e), "external_id": payload.get("id")})
+            return [{"error": str(e), "external_id": payload.get("id")}]
 
-        return results
-
-    # ═══════════════════════════════════════════════════════════
-    #  CORE: Create Transaction from Bank Data
-    # ═══════════════════════════════════════════════════════════
+    # ── Core: Create Transaction from Bank Data ───────────────────
 
     async def _create_transaction_from_bank(
         self,
@@ -168,7 +122,7 @@ class BankWebhookService:
     ) -> dict:
         """Create a new transaction from bank webhook data."""
 
-        # ─── 1. Check Duplicate ─────────────────────────────
+        # 1. Kiểm tra duplicate
         existing = await self.db.execute(
             select(TransactionModel).where(
                 TransactionModel.user_id == user_id,
@@ -180,42 +134,42 @@ class BankWebhookService:
             logger.info(f"Duplicate webhook ignored: {source}/{external_id}")
             return {"status": "duplicate", "external_id": external_id}
 
-        # ─── 2. Auto-classify ───────────────────────────────
-        from app.services.classification_service import ClassificationService
-        classifier = ClassificationService()
-        classification = classifier.classify(description, is_income)
+        # 2. Auto-classify
+        category, category_label = _classifier.classify(description, is_income)
 
-        # ─── 3. Create Transaction ──────────────────────────
+        # 3. Tạo Transaction
+        acc_suffix = bank_account[-4:] if len(bank_account) > 4 else bank_account
         tx = TransactionModel(
             user_id=user_id,
             description=description,
             amount=amount,
             type="income" if is_income else "expense",
-            category=classification["category"],
-            category_label=classification["category_label"],
+            category=category,
+            category_label=category_label,
             payment_method="bank",
             transaction_date=transaction_date,
             source=source,
             external_ref=external_id,
             bank_ref=reference,
-            status="classified",  # Auto-classified, ready for user confirmation
-            note=f"Tự động từ {source.upper()} | {bank_name} {bank_account[-4:] if len(bank_account) > 4 else bank_account}",
+            status="classified",
+            note=f"Tự động từ {source.upper()} | {bank_name} {acc_suffix}",
         )
         self.db.add(tx)
 
-        # ─── 4. Audit Log ──────────────────────────────────
+        # 4. Audit Log
         audit = AuditLog(
             user_id=user_id,
             action="bank_webhook_received",
-            entity_type="transaction",
-            details=json.dumps({
+            resource_type="transaction",
+            resource_id=str(tx.id) if tx.id else None,
+            description=json.dumps({
                 "source": source,
                 "external_id": external_id,
                 "ref": reference,
                 "amount": amount,
                 "is_income": is_income,
                 "bank": f"{bank_code} {bank_account}",
-                "auto_category": classification["category_label"],
+                "auto_category": category_label,
             }, ensure_ascii=False),
         )
         self.db.add(audit)
@@ -224,9 +178,9 @@ class BankWebhookService:
         await self.db.refresh(tx)
 
         logger.info(
-            f"✅ Bank webhook → Transaction created: "
+            f"Bank webhook → Transaction created: "
             f"{source}/{external_id} | {'thu' if is_income else 'chi'} "
-            f"{amount:,.0f} VND | {classification['category_label']}"
+            f"{amount:,.0f} VND | {category_label}"
         )
 
         return {
@@ -235,24 +189,19 @@ class BankWebhookService:
             "external_id": external_id,
             "amount": amount,
             "type": "income" if is_income else "expense",
-            "category": classification["category_label"],
+            "category": category_label,
             "description": description,
             "auto_classified": True,
             "needs_confirmation": True,
         }
 
-    # ═══════════════════════════════════════════════════════════
-    #  SECURITY: Verify Webhook Signatures
-    # ═══════════════════════════════════════════════════════════
+    # ── Security: Verify Webhook Signatures ───────────────────────
 
     @staticmethod
     def verify_casso_webhook(payload_body: bytes, signature: str) -> bool:
-        """
-        Verify Casso webhook signature.
-        Casso sends X-Casso-Signature header with HMAC-SHA256.
-        """
+        """Verify Casso HMAC-SHA256 signature (X-Casso-Signature header)."""
         if not settings.casso_webhook_secret:
-            return True  # Skip verification if no secret configured
+            return True  # Bỏ qua nếu chưa cấu hình secret
 
         expected = hmac.new(
             settings.casso_webhook_secret.encode(),
@@ -264,33 +213,21 @@ class BankWebhookService:
 
     @staticmethod
     def verify_sepay_webhook(api_key: str) -> bool:
-        """
-        Verify Sepay webhook by API Key in Authorization header.
-        Sepay sends: Authorization: Apikey YOUR_API_KEY
-        """
+        """Verify Sepay API Key (Authorization: Apikey YOUR_API_KEY)."""
         if not settings.sepay_api_key:
-            return True  # Skip if not configured
+            return True  # Bỏ qua nếu chưa cấu hình
 
         return api_key == settings.sepay_api_key
 
-    # ═══════════════════════════════════════════════════════════
-    #  HELPERS
-    # ═══════════════════════════════════════════════════════════
+    # ── Helpers ───────────────────────────────────────────────────
 
     @staticmethod
     def _parse_datetime(dt_str: Optional[str]) -> datetime:
-        """Parse various datetime formats from bank webhooks."""
+        """Parse nhiều format datetime từ bank webhooks."""
         if not dt_str:
             return datetime.utcnow()
 
-        formats = [
-            "%Y-%m-%d %H:%M:%S",
-            "%Y-%m-%dT%H:%M:%S",
-            "%Y-%m-%dT%H:%M:%S.%f",
-            "%d/%m/%Y %H:%M:%S",
-            "%Y-%m-%d",
-        ]
-        for fmt in formats:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "%d/%m/%Y %H:%M:%S", "%Y-%m-%d"):
             try:
                 return datetime.strptime(dt_str, fmt)
             except ValueError:
@@ -301,7 +238,7 @@ class BankWebhookService:
 
     @staticmethod
     def _extract_bank_code(gateway: str) -> str:
-        """Extract bank code from Sepay gateway string like 'VCB - COMPANY'."""
+        """Extract bank code từ Sepay gateway string như 'VCB - COMPANY'."""
         if not gateway:
             return "UNKNOWN"
         return gateway.split("-")[0].strip().upper()

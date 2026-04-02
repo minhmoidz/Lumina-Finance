@@ -1,50 +1,102 @@
 """
-╔══════════════════════════════════════════════════════════════╗
-║  AI SERVICE — Google Gemini Integration                      ║
-║  ─────────────────────────────────────────────               ║
-║  • OCR: Bóc tách dữ liệu từ ảnh hóa đơn                   ║
-║  • Smart Classification: Phân loại giao dịch thông minh     ║
-║  • Financial Insights: Phân tích xu hướng tài chính         ║
-╚══════════════════════════════════════════════════════════════╝
+AI Service — Google Gemini integration for RevTax.
+
+Features:
+  - OCR: Bóc tách dữ liệu từ ảnh hóa đơn (delegates to OCRScannerService)
+  - Smart Classification: Phân loại giao dịch bằng Gemini
+  - Financial Insights: Phân tích xu hướng tài chính
 """
 import json
-import base64
+import asyncio
 from typing import Optional
 from loguru import logger
 
 import google.generativeai as genai
+from google.api_core import exceptions as google_exceptions
 from app.core.config import get_settings
 
 settings = get_settings()
 
+# ── Model fallback chain ─────────────────────────────────────
+# Mỗi model có quota riêng trên free tier → fallback khi 1 model bị 429
+GEMINI_MODELS = [
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-2.5-flash",
+]
+
+
+def _parse_json_response(text: str) -> dict:
+    """Parse JSON từ Gemini response, xử lý markdown code fences."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("```")[1]
+        if text.startswith("json"):
+            text = text[4:]
+        text = text.strip()
+    return json.loads(text)
+
+
+def _is_rate_limit_error(e: Exception) -> bool:
+    """Kiểm tra có phải lỗi 429 rate limit không."""
+    if isinstance(e, google_exceptions.ResourceExhausted):
+        return True
+    return "429" in str(e)
+
 
 class AIService:
-    """Google Gemini AI integration for Lumina Finance."""
+    """Google Gemini AI integration for RevTax."""
 
     def __init__(self):
         genai.configure(api_key=settings.gemini_api_key)
-        self.model = genai.GenerativeModel("gemini-2.0-flash")
-        self.vision_model = genai.GenerativeModel("gemini-2.0-flash")
+        # Tạo sẵn tất cả models trong fallback chain
+        self._models = {
+            name: genai.GenerativeModel(name) for name in GEMINI_MODELS
+        }
+        self.model = self._models[GEMINI_MODELS[0]]  # default model
 
-    # ─── OCR: Bóc tách hóa đơn ──────────────────────────────
+    async def _call_with_retry(self, coro_factory, description: str = "API call"):
+        """
+        Gọi Gemini API với fallback tự động qua nhiều model khi gặp 429.
+        coro_factory: callable(model_name, model) → coroutine
+        """
+        last_error = None
+        for model_name in GEMINI_MODELS:
+            model = self._models[model_name]
+            try:
+                return await coro_factory(model_name, model)
+            except Exception as e:
+                if _is_rate_limit_error(e):
+                    last_error = e
+                    logger.warning(
+                        f"Gemini 429 ({description}) trên {model_name}, "
+                        f"chuyển sang model tiếp theo..."
+                    )
+                    continue
+                else:
+                    raise  # Non-429 errors propagate immediately
+
+        # Tất cả model đều bị 429 → retry model đầu tiên sau delay
+        logger.warning(
+            f"Tất cả Gemini models bị 429 ({description}), "
+            f"đợi 15s rồi thử lại..."
+        )
+        await asyncio.sleep(15)
+        try:
+            return await coro_factory(GEMINI_MODELS[0], self.model)
+        except Exception:
+            raise last_error  # Raise original error
+
+    # ── OCR Receipt ───────────────────────────────────────────────
 
     async def ocr_receipt(self, image_bytes: bytes, mime_type: str = "image/jpeg") -> dict:
         """
-        Bóc tách thông tin từ ảnh hóa đơn/biên lai sử dụng Gemini Vision.
+        Bóc tách thông tin từ ảnh hóa đơn bằng Gemini Vision.
 
-        Returns:
-        {
-            "description": "Mua nguyên liệu trà sữa",
-            "amount": 2450000,
-            "date": "2024-10-24",
-            "category": "Nguyên liệu",
-            "vendor": "Công ty TNHH Thành Đạt",
-            "invoice_number": "HĐ-2024-1892",
-            "confidence": 0.95
-        }
+        Note: Endpoint /scan/* dùng OCRScannerService (đầy đủ hơn).
+        Endpoint /ai/ocr-receipt dùng hàm này (legacy, format đơn giản hơn).
         """
-        prompt = """
-Bạn là AI chuyên bóc tách dữ liệu hóa đơn tài chính Việt Nam.
+        prompt = """Bạn là AI chuyên bóc tách dữ liệu hóa đơn tài chính Việt Nam.
 Phân tích ảnh hóa đơn/biên lai này và trích xuất thông tin theo format JSON:
 
 {
@@ -60,55 +112,32 @@ Phân tích ảnh hóa đơn/biên lai này và trích xuất thông tin theo fo
     "confidence": 0.0-1.0 (độ tin cậy)
 }
 
-CHÚ Ý:
-- Trả về ONLY JSON, không có text giải thích
-- Nếu không đọc được trường nào, để null
-- Số tiền phải là số nguyên (VND)
-- Ưu tiên chính xác hơn đoán sai
-"""
+Trả về ONLY JSON. Nếu không đọc được trường nào, để null."""
         try:
-            image_part = {
-                "mime_type": mime_type,
-                "data": image_bytes,
-            }
-            response = self.vision_model.generate_content([prompt, image_part])
-            result_text = response.text.strip()
-
-            # Parse JSON from response
-            if result_text.startswith("```"):
-                result_text = result_text.split("```")[1]
-                if result_text.startswith("json"):
-                    result_text = result_text[4:]
-                result_text = result_text.strip()
-
-            result = json.loads(result_text)
+            image_part = {"mime_type": mime_type, "data": image_bytes}
+            response = await self._call_with_retry(
+                lambda name, m: m.generate_content_async([prompt, image_part]),
+                description="OCR"
+            )
+            result = _parse_json_response(response.text)
             logger.info(f"OCR result: {result.get('description', 'N/A')} - {result.get('amount', 0)}")
             return result
-
         except json.JSONDecodeError:
-            logger.error(f"OCR JSON parse error: {result_text[:200]}")
+            logger.error("OCR JSON parse error")
             return {"error": "Không thể đọc hóa đơn. Vui lòng chụp rõ hơn.", "confidence": 0}
         except Exception as e:
             logger.error(f"OCR error: {e}")
             return {"error": str(e), "confidence": 0}
 
-    # ─── Smart Classification ────────────────────────────────
+    # ── Smart Classification ──────────────────────────────────────
 
     async def classify_transaction(self, description: str, amount: float, is_income: bool) -> dict:
         """
-        Phân loại giao dịch thông minh sử dụng Gemini.
-        Dùng khi rule-based classification không tự tin (unknown).
+        Phân loại giao dịch bằng Gemini — dùng khi rule-based classification trả về unknown.
 
-        Returns:
-        {
-            "category": "revenue/expense/internal_transfer/loan/borrow/refund",
-            "category_label": "Bán hàng",
-            "confidence": 0.92,
-            "reasoning": "Mô tả chứa từ khóa 'bán hàng' và là giao dịch thu"
-        }
+        Returns: {category, category_label, sub_category, confidence, reasoning}
         """
-        prompt = f"""
-Bạn là AI phân loại giao dịch tài chính cho hộ kinh doanh nhỏ Việt Nam.
+        prompt = f"""Bạn là AI phân loại giao dịch tài chính cho hộ kinh doanh nhỏ Việt Nam.
 
 GIAO DỊCH:
 - Mô tả: "{description}"
@@ -123,24 +152,18 @@ Trả về JSON:
 {{
     "category": "category_code",
     "category_label": "Tên tiếng Việt",
-    "sub_category": "Phân loại chi tiết (Nguyên liệu, Nhân sự, v.v.)",
+    "sub_category": "Phân loại chi tiết",
     "confidence": 0.0-1.0,
     "reasoning": "Lý do ngắn gọn"
 }}
 
-Chỉ trả về JSON, không giải thích thêm.
-"""
+Chỉ trả về JSON."""
         try:
-            response = self.model.generate_content(prompt)
-            result_text = response.text.strip()
-
-            if result_text.startswith("```"):
-                result_text = result_text.split("```")[1]
-                if result_text.startswith("json"):
-                    result_text = result_text[4:]
-                result_text = result_text.strip()
-
-            return json.loads(result_text)
+            response = await self._call_with_retry(
+                lambda name, m: m.generate_content_async(prompt),
+                description="classify"
+            )
+            return _parse_json_response(response.text)
         except Exception as e:
             logger.error(f"AI classify error: {e}")
             return {
@@ -150,7 +173,7 @@ Chỉ trả về JSON, không giải thích thêm.
                 "reasoning": f"AI error: {str(e)}",
             }
 
-    # ─── Financial Insights ──────────────────────────────────
+    # ── Financial Insights ────────────────────────────────────────
 
     async def generate_insights(
         self,
@@ -162,22 +185,18 @@ Chỉ trả về JSON, không giải thích thêm.
         """
         Phân tích xu hướng tài chính và đưa ra khuyến nghị.
 
-        Returns:
-        {
-            "summary": "Tóm tắt tình hình tài chính",
-            "trends": ["Xu hướng 1", "Xu hướng 2"],
-            "recommendations": ["Khuyến nghị 1", "Khuyến nghị 2"],
-            "risk_alerts": ["Cảnh báo 1"]
-        }
+        Returns: {summary, trends, recommendations, risk_alerts, tax_tips, health_score}
         """
-        prompt = f"""
-Bạn là chuyên gia tài chính cho hộ kinh doanh nhỏ Việt Nam.
+        profit = total_income - total_expense
+        margin = (profit / total_income * 100) if total_income > 0 else 0
+
+        prompt = f"""Bạn là chuyên gia tài chính cho hộ kinh doanh nhỏ Việt Nam.
 
 DỮ LIỆU KINH DOANH:
 - Tổng doanh thu: {total_income:,.0f} VND
 - Tổng chi phí: {total_expense:,.0f} VND
-- Lợi nhuận: {total_income - total_expense:,.0f} VND
-- Biên lợi nhuận: {((total_income - total_expense) / total_income * 100) if total_income > 0 else 0:.1f}%
+- Lợi nhuận: {profit:,.0f} VND
+- Biên lợi nhuận: {margin:.1f}%
 
 DOANH THU THEO THÁNG:
 {json.dumps(monthly_revenue, ensure_ascii=False, indent=2)}
@@ -188,27 +207,20 @@ TOP DANH MỤC CHI PHÍ:
 Phân tích và trả về JSON:
 {{
     "summary": "Tóm tắt 2-3 câu về tình hình tài chính",
-    "trends": ["Xu hướng 1 (ngắn gọn)", "Xu hướng 2"],
-    "recommendations": ["Khuyến nghị hành động 1", "Khuyến nghị 2", "Khuyến nghị 3"],
+    "trends": ["Xu hướng 1", "Xu hướng 2"],
+    "recommendations": ["Khuyến nghị 1", "Khuyến nghị 2", "Khuyến nghị 3"],
     "risk_alerts": ["Cảnh báo rủi ro nếu có"],
     "tax_tips": ["Mẹo tối ưu thuế 1", "Mẹo 2"],
     "health_score": 0-100
 }}
 
-Ngôn ngữ: Tiếng Việt, đơn giản, dễ hiểu cho tiểu thương.
-Chỉ trả về JSON.
-"""
+Ngôn ngữ: Tiếng Việt, đơn giản, dễ hiểu. Chỉ trả về JSON."""
         try:
-            response = self.model.generate_content(prompt)
-            result_text = response.text.strip()
-
-            if result_text.startswith("```"):
-                result_text = result_text.split("```")[1]
-                if result_text.startswith("json"):
-                    result_text = result_text[4:]
-                result_text = result_text.strip()
-
-            return json.loads(result_text)
+            response = await self._call_with_retry(
+                lambda name, m: m.generate_content_async(prompt),
+                description="insights"
+            )
+            return _parse_json_response(response.text)
         except Exception as e:
             logger.error(f"AI insights error: {e}")
             return {
@@ -218,3 +230,44 @@ Chỉ trả về JSON.
                 "risk_alerts": [],
                 "health_score": 0,
             }
+
+    # ── AI Chat Assistant ─────────────────────────────────────────
+
+    async def chat_with_context(self, history: list[dict], system_context: str) -> str:
+        """
+        Trò chuyện với AI (Chatbot) với bối cảnh dữ liệu (RAG).
+        history: array tin nhắn dạng [{"role": "user"/"model", "parts": [{"text": "..."}]}] (chuẩn Gemini)
+        system_context: System prompt được nhúng ẩn.
+        """
+        try:
+            formatted_history = []
+            for msg in history:
+                role = msg.get("role")
+                parts = msg.get("parts", [])
+                text = ""
+                if isinstance(parts, list) and len(parts) > 0:
+                    text_part = parts[0]
+                    text = text_part.get("text", "") if isinstance(text_part, dict) else str(text_part)
+
+                if text:
+                    formatted_history.append({"role": role, "parts": [text]})
+
+            if not formatted_history or formatted_history[-1]["role"] != "user":
+                return "Lỗi: Tin nhắn cuối cùng không phải từ user."
+
+            latest_msg = formatted_history.pop()["parts"][0]
+
+            async def _chat_factory(model_name, model):
+                """Tạo chat model mới cho mỗi fallback attempt."""
+                chat_model = genai.GenerativeModel(
+                    model_name=model_name,
+                    system_instruction=system_context
+                )
+                chat = chat_model.start_chat(history=formatted_history.copy())
+                return await chat.send_message_async(latest_msg)
+
+            response = await self._call_with_retry(_chat_factory, description="chat")
+            return response.text
+        except Exception as e:
+            logger.error(f"AI chat error: {e}")
+            return "Xin lỗi, hiện tại hệ thống AI đang quá tải hoặc gặp sự cố. Vui lòng thử lại sau."

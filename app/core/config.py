@@ -1,5 +1,5 @@
 """
-Lumina Finance Backend — Core Configuration
+RevTax Backend — Core Configuration
 """
 from pydantic_settings import BaseSettings
 from pydantic import Field
@@ -8,14 +8,19 @@ from functools import lru_cache
 
 class Settings(BaseSettings):
     # ─── App ─────────────────────────────────────────
-    app_name: str = "lumina-finance-api"
+    app_name: str = "revtax-api"
     app_version: str = "1.0.0"
     debug: bool = False
     secret_key: str = "change-me"
-    allowed_origins: list[str] = ["http://localhost:3000"]
+    allowed_origins: str = "http://localhost:3000"
+
+    @property
+    def allowed_origins_list(self) -> list[str]:
+        """Parse comma-separated ALLOWED_ORIGINS string into list."""
+        return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
 
     # ─── Database ────────────────────────────────────
-    database_url: str = "postgresql+asyncpg://lumina:lumina_secret@localhost:5432/lumina_finance"
+    database_url: str = "postgresql+asyncpg://revtax:revtax_secret@localhost:5432/revtax"
     database_echo: bool = False
 
     # ─── Redis ───────────────────────────────────────
@@ -31,7 +36,7 @@ class Settings(BaseSettings):
     s3_endpoint_url: str = "http://localhost:9000"
     s3_access_key: str = "minioadmin"
     s3_secret_key: str = "minioadmin"
-    s3_bucket_name: str = "lumina-finance"
+    s3_bucket_name: str = "revtax"
     s3_region: str = "us-east-1"
 
     # ─── Celery ──────────────────────────────────────

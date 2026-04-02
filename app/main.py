@@ -1,7 +1,5 @@
 """
-╔══════════════════════════════════════════════════════════════╗
-║  LUMINA FINANCE BACKEND — FastAPI Application Entry Point   ║
-╚══════════════════════════════════════════════════════════════╝
+RevTax Backend — FastAPI Application Entry Point
 """
 from contextlib import asynccontextmanager
 
@@ -23,23 +21,20 @@ async def lifespan(app: FastAPI):
     """Application startup/shutdown lifecycle."""
     logger.info(f"🚀 Starting {settings.app_name} v{settings.app_version}")
 
-    # Create tables if they don't exist (idempotent — safe for production)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     logger.info("📦 Database tables verified")
 
     yield
 
-    # Shutdown
     await engine.dispose()
     logger.info("🛑 Application shutdown complete")
 
 
-# ─── App Instance ─────────────────────────────────────────
 app = FastAPI(
-    title="Lumina Finance API",
+    title="RevTax API",
     description=(
-        "Backend API for Lumina Finance — "
+        "Backend API for RevTax — "
         "Household tax management for Vietnamese small businesses. "
         "Supports transaction management, dynamic tax calculation, "
         "automated ledger generation (S1/S6/S7), and bank CSV import."
@@ -50,25 +45,25 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
-# ─── CORS Middleware ──────────────────────────────────────
+# CORS — thu hẹp origins trong production bằng cách set ALLOWED_ORIGINS trong .env
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.allowed_origins + ["*"],  # Restrict in production
+    allow_origins=settings.allowed_origins_list if not settings.debug else ["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-# ─── Global Exception Handler ────────────────────────────
 @app.exception_handler(AppException)
 async def app_exception_handler(request: Request, exc: AppException):
+    detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail), "error_code": "UNKNOWN"}
     return JSONResponse(
         status_code=exc.status_code,
         content={
             "success": False,
-            "message": exc.detail.get("message", "Unknown error") if isinstance(exc.detail, dict) else str(exc.detail),
-            "error_code": exc.detail.get("error_code", "UNKNOWN") if isinstance(exc.detail, dict) else "UNKNOWN",
+            "message": detail.get("message", "Unknown error"),
+            "error_code": detail.get("error_code", "UNKNOWN"),
         },
     )
 
@@ -86,11 +81,9 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 
-# ─── Include API Routers ─────────────────────────────────
 app.include_router(api_v1_router)
 
 
-# ─── Health Check ─────────────────────────────────────────
 @app.get("/health", tags=["System"])
 async def health_check():
     return {
@@ -103,7 +96,7 @@ async def health_check():
 @app.get("/", tags=["System"])
 async def root():
     return {
-        "message": "Lumina Finance API",
+        "message": "RevTax API",
         "version": settings.app_version,
         "docs": "/docs",
     }

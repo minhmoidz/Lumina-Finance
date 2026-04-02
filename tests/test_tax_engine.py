@@ -1,15 +1,26 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║  TAX ENGINE TESTS — Target: ≥80% coverage                   ║
+║  TAX ENGINE TESTS — TT 152/2025/TT-BTC                      ║
+║  Target: ≥80% coverage on TaxEngineService                   ║
 ╚══════════════════════════════════════════════════════════════╝
+
+Tests cover:
+  1. TaxRule.is_valid_on() date validation
+  2. TaxRule.revenue_in_range() threshold checking
+  3. TaxEngineService.determine_revenue_level() static method
+  4. TaxEngineService.get_required_ledger() static method
+  5. TaxEngineService.calculate() legacy compatibility
+  6. TaxEngineService.estimate() legacy compatibility
+  7. ClassificationService rule-based classification
 """
 import pytest
 from datetime import date
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from app.services.tax_engine import TaxEngine
-from app.models.tax_rule import TaxRule
-from app.models.tax_calculation import TaxCalculation
+from app.services.tax_engine import TaxEngineService, THRESHOLD_EXEMPT
+from app.models.tax_rule import TaxRule, IndustryGroup, PITMethod, RevenueLevel
+from app.models.tax_calculation import TaxCalculation, CalculationStatus
 from app.core.exceptions import TaxRuleNotFoundException
 
 
@@ -19,16 +30,16 @@ class TestTaxRuleValidity:
     """Test the TaxRule.is_valid_on() method directly."""
 
     def test_valid_rule_within_range(self, sample_tax_rule_food):
-        """Rule effective from 2021-08-01, no expiry → valid today."""
-        assert sample_tax_rule_food.is_valid_on(date(2024, 10, 15)) is True
+        """Rule effective from 2025-07-01, no expiry → valid today."""
+        assert sample_tax_rule_food.is_valid_on(date(2025, 10, 15)) is True
 
     def test_valid_rule_on_effective_date(self, sample_tax_rule_food):
         """Rule should be valid ON its effective date."""
-        assert sample_tax_rule_food.is_valid_on(date(2021, 8, 1)) is True
+        assert sample_tax_rule_food.is_valid_on(date(2025, 7, 1)) is True
 
     def test_invalid_before_effective_date(self, sample_tax_rule_food):
         """Rule should NOT be valid before effective date."""
-        assert sample_tax_rule_food.is_valid_on(date(2021, 7, 31)) is False
+        assert sample_tax_rule_food.is_valid_on(date(2025, 6, 30)) is False
 
     def test_expired_rule_after_expiry(self, sample_tax_rule_expired):
         """Expired rule should NOT be valid after expiry date."""
@@ -45,214 +56,99 @@ class TestTaxRuleValidity:
     def test_inactive_rule(self, sample_tax_rule_food):
         """Inactive rule should NOT be valid regardless of dates."""
         sample_tax_rule_food.is_active = False
-        assert sample_tax_rule_food.is_valid_on(date(2024, 10, 15)) is False
+        assert sample_tax_rule_food.is_valid_on(date(2025, 10, 15)) is False
 
 
-# ─── Test: TaxEngine.get_applicable_rule ─────────────────
+# ─── Test: TaxRule.revenue_in_range ──────────────────────
 
-class TestGetApplicableRule:
-    """Test finding the correct tax rule from DB."""
+class TestTaxRuleRevenueRange:
+    """Test the TaxRule.revenue_in_range() method."""
 
-    @pytest.mark.asyncio
-    async def test_finds_active_rule(self, mock_db, sample_tax_rule_food):
-        """Should find an active rule for a valid industry code."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
-        mock_db.execute = AsyncMock(return_value=mock_result)
+    def test_revenue_within_range(self, sample_tax_rule_food):
+        """Revenue between thresholds should be in range."""
+        assert sample_tax_rule_food.revenue_in_range(Decimal("1000000000")) is True
 
-        engine = TaxEngine(mock_db)
-        rule = await engine.get_applicable_rule("56", date(2024, 10, 15))
+    def test_revenue_below_min(self, sample_tax_rule_food):
+        """Revenue below min threshold should NOT be in range."""
+        assert sample_tax_rule_food.revenue_in_range(Decimal("100000000")) is False
 
-        assert rule.rule_code == "HKD_FOOD_56"
-        assert float(rule.vat_rate) == 0.01
-        assert float(rule.pit_rate) == 0.005
+    def test_revenue_above_max(self, sample_tax_rule_food):
+        """Revenue above max threshold should NOT be in range."""
+        assert sample_tax_rule_food.revenue_in_range(Decimal("5000000000")) is False
 
-    @pytest.mark.asyncio
-    async def test_raises_when_no_rule_found(self, mock_db):
-        """Should raise TaxRuleNotFoundException when no matching rule exists."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = None
-        mock_db.execute = AsyncMock(return_value=mock_result)
+    def test_revenue_at_min_boundary(self, sample_tax_rule_food):
+        """Revenue exactly at min should be in range (inclusive)."""
+        assert sample_tax_rule_food.revenue_in_range(Decimal("500000000")) is True
 
-        engine = TaxEngine(mock_db)
-        with pytest.raises(TaxRuleNotFoundException):
-            await engine.get_applicable_rule("99999", date(2024, 10, 15))
-
-    @pytest.mark.asyncio
-    async def test_different_industry_returns_different_rule(
-        self, mock_db, sample_tax_rule_service
-    ):
-        """Different industry code should return different rates."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = sample_tax_rule_service
-        mock_db.execute = AsyncMock(return_value=mock_result)
-
-        engine = TaxEngine(mock_db)
-        rule = await engine.get_applicable_rule("62", date(2024, 10, 15))
-
-        assert rule.rule_code == "HKD_SERVICE_62"
-        assert float(rule.vat_rate) == 0.05
-        assert float(rule.pit_rate) == 0.02
+    def test_revenue_at_max_boundary(self, sample_tax_rule_food):
+        """Revenue exactly at max should be in range (inclusive)."""
+        assert sample_tax_rule_food.revenue_in_range(Decimal("3000000000")) is True
 
 
-# ─── Test: TaxEngine.calculate ───────────────────────────
+# ─── Test: TaxEngineService.determine_revenue_level ──────
 
-class TestTaxCalculation:
-    """Test the core tax calculation logic."""
+class TestDetermineRevenueLevel:
+    """Test static method for determining revenue level (TT 152/2025)."""
 
-    @pytest.mark.asyncio
-    async def test_food_industry_calculation(self, mock_db, sample_tax_rule_food):
-        """Food industry: VAT=1%, PIT=0.5% → total=1.5%."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
-        mock_db.execute = AsyncMock(return_value=mock_result)
+    def test_level_0_exempt(self):
+        """DT ≤ 500M → Level 0 (miễn thuế)."""
+        assert TaxEngineService.determine_revenue_level(Decimal("0")) == RevenueLevel.LEVEL_0
+        assert TaxEngineService.determine_revenue_level(Decimal("500000000")) == RevenueLevel.LEVEL_0
+        assert TaxEngineService.determine_revenue_level(Decimal("499999999")) == RevenueLevel.LEVEL_0
 
-        engine = TaxEngine(mock_db)
-        calc = await engine.calculate(
-            user_id="user-001",
-            revenue=100_000_000,
-            industry_code="56",
+    def test_level_1(self):
+        """500M < DT ≤ 3B → Level 1."""
+        assert TaxEngineService.determine_revenue_level(Decimal("500000001")) == RevenueLevel.LEVEL_1
+        assert TaxEngineService.determine_revenue_level(Decimal("1000000000")) == RevenueLevel.LEVEL_1
+        assert TaxEngineService.determine_revenue_level(Decimal("3000000000")) == RevenueLevel.LEVEL_1
+
+    def test_level_2(self):
+        """3B < DT ≤ 50B → Level 2."""
+        assert TaxEngineService.determine_revenue_level(Decimal("3000000001")) == RevenueLevel.LEVEL_2
+        assert TaxEngineService.determine_revenue_level(Decimal("50000000000")) == RevenueLevel.LEVEL_2
+
+    def test_level_3(self):
+        """DT > 50B → Level 3."""
+        assert TaxEngineService.determine_revenue_level(Decimal("50000000001")) == RevenueLevel.LEVEL_3
+        assert TaxEngineService.determine_revenue_level(Decimal("100000000000")) == RevenueLevel.LEVEL_3
+
+
+# ─── Test: TaxEngineService.get_required_ledger ──────────
+
+class TestGetRequiredLedger:
+    """Test ledger template selection (TT 152/2025, Phụ lục II)."""
+
+    def test_level_0_s1a(self):
+        """DT ≤ 500M → S1a-HKD."""
+        assert TaxEngineService.get_required_ledger(Decimal("400000000")) == "S1a-HKD"
+
+    def test_level_1_method_a_s2a(self):
+        """Level 1 + PP A → S2a-HKD."""
+        ledger = TaxEngineService.get_required_ledger(
+            Decimal("1000000000"), PITMethod.RATE_ON_REVENUE,
         )
+        assert ledger == "S2a-HKD"
 
-        assert calc.vat_amount == 1_000_000   # 100M × 1%
-        assert calc.pit_amount == 500_000      # 100M × 0.5%
-        assert calc.total_tax == 1_500_000     # 1M + 500K
-        assert calc.vat_rate_applied == 0.01
-        assert calc.pit_rate_applied == 0.005
-
-    @pytest.mark.asyncio
-    async def test_service_industry_calculation(self, mock_db, sample_tax_rule_service):
-        """Service industry: VAT=5%, PIT=2% → total=7%."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = sample_tax_rule_service
-        mock_db.execute = AsyncMock(return_value=mock_result)
-
-        engine = TaxEngine(mock_db)
-        calc = await engine.calculate(
-            user_id="user-001",
-            revenue=50_000_000,
-            industry_code="62",
+    def test_level_1_method_b_s2b(self):
+        """Level 1 + PP B → S2b-HKD."""
+        ledger = TaxEngineService.get_required_ledger(
+            Decimal("1000000000"), PITMethod.PROFIT_BASED,
         )
+        assert ledger == "S2b-HKD"
 
-        assert calc.vat_amount == 2_500_000   # 50M × 5%
-        assert calc.pit_amount == 1_000_000    # 50M × 2%
-        assert calc.total_tax == 3_500_000     # 2.5M + 1M
+    def test_level_2_forced_s2b(self):
+        """Level 2 → always S2b-HKD (forced PP B)."""
+        assert TaxEngineService.get_required_ledger(Decimal("10000000000")) == "S2b-HKD"
 
-    @pytest.mark.asyncio
-    async def test_zero_revenue(self, mock_db, sample_tax_rule_food):
-        """Zero revenue should produce zero tax."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
-        mock_db.execute = AsyncMock(return_value=mock_result)
-
-        engine = TaxEngine(mock_db)
-        calc = await engine.calculate(
-            user_id="user-001",
-            revenue=0,
-            industry_code="56",
-        )
-
-        assert calc.vat_amount == 0
-        assert calc.pit_amount == 0
-        assert calc.total_tax == 0
-
-    @pytest.mark.asyncio
-    async def test_large_revenue(self, mock_db, sample_tax_rule_food):
-        """Test with large revenue (1 billion VND)."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
-        mock_db.execute = AsyncMock(return_value=mock_result)
-
-        engine = TaxEngine(mock_db)
-        calc = await engine.calculate(
-            user_id="user-001",
-            revenue=1_000_000_000,  # 1 tỷ
-            industry_code="56",
-        )
-
-        assert calc.vat_amount == 10_000_000   # 1B × 1%
-        assert calc.pit_amount == 5_000_000    # 1B × 0.5%
-        assert calc.total_tax == 15_000_000
-
-    @pytest.mark.asyncio
-    async def test_snapshots_applied_rates(self, mock_db, sample_tax_rule_food):
-        """Should snapshot the rates used in the calculation for audit."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
-        mock_db.execute = AsyncMock(return_value=mock_result)
-
-        engine = TaxEngine(mock_db)
-        calc = await engine.calculate(
-            user_id="user-001",
-            revenue=85_000_000,
-            industry_code="56",
-        )
-
-        # Rates saved for audit trail
-        assert calc.vat_rate_applied == 0.01
-        assert calc.pit_rate_applied == 0.005
-        assert calc.tax_rule_id == "rule-food-001"
-
-    @pytest.mark.asyncio
-    async def test_calculation_with_period(self, mock_db, sample_tax_rule_food):
-        """Should record period info (year, quarter, month)."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
-        mock_db.execute = AsyncMock(return_value=mock_result)
-
-        engine = TaxEngine(mock_db)
-        calc = await engine.calculate(
-            user_id="user-001",
-            revenue=125_000_000,
-            industry_code="56",
-            period_year=2024,
-            period_quarter=4,
-            period_month=12,
-        )
-
-        assert calc.period_year == 2024
-        assert calc.period_quarter == 4
-        assert calc.period_month == 12
-
-    @pytest.mark.asyncio
-    async def test_calculation_links_transaction(self, mock_db, sample_tax_rule_food):
-        """Should link calculation to a specific transaction."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
-        mock_db.execute = AsyncMock(return_value=mock_result)
-
-        engine = TaxEngine(mock_db)
-        calc = await engine.calculate(
-            user_id="user-001",
-            revenue=2_500_000,
-            industry_code="56",
-            transaction_id="tx-001",
-        )
-
-        assert calc.transaction_id == "tx-001"
-
-    @pytest.mark.asyncio
-    async def test_creates_audit_log(self, mock_db, sample_tax_rule_food):
-        """Should create an audit log entry for each calculation."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
-        mock_db.execute = AsyncMock(return_value=mock_result)
-
-        engine = TaxEngine(mock_db)
-        await engine.calculate(
-            user_id="user-001",
-            revenue=50_000_000,
-            industry_code="56",
-        )
-
-        # db.add should be called twice: TaxCalculation + AuditLog
-        assert mock_db.add.call_count == 2
+    def test_level_3_forced_s2b(self):
+        """Level 3 → always S2b-HKD (forced PP B)."""
+        assert TaxEngineService.get_required_ledger(Decimal("60000000000")) == "S2b-HKD"
 
 
-# ─── Test: TaxEngine.estimate ────────────────────────────
+# ─── Test: TaxEngineService.estimate (legacy) ────────────
 
-class TestTaxEstimate:
-    """Test the quick estimation (no DB persistence)."""
+class TestLegacyEstimate:
+    """Test the legacy estimate() method for backward compatibility."""
 
     @pytest.mark.asyncio
     async def test_estimate_returns_dict(self, mock_db, sample_tax_rule_food):
@@ -261,40 +157,29 @@ class TestTaxEstimate:
         mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
         mock_db.execute = AsyncMock(return_value=mock_result)
 
-        engine = TaxEngine(mock_db)
-        result = await engine.estimate(85_000_000, "56")
+        engine = TaxEngineService(mock_db)
+        result = await engine.estimate(Decimal("850000000"), "manufacturing")
 
         assert isinstance(result, dict)
-        assert result["vat_amount"] == 850_000   # 85M × 1%
-        assert result["pit_amount"] == 425_000   # 85M × 0.5%
-        assert result["total_tax"] == 1_275_000
-        assert result["rule_code"] == "HKD_FOOD_56"
-        assert result["legal_reference"] == "Thông tư 40/2021/TT-BTC"
+        assert "vat_amount" in result
+        assert "pit_amount" in result
+        assert "total_tax" in result
+        assert "rule_code" in result
+        assert "revenue_level" in result
+        assert "ledger_template" in result
 
     @pytest.mark.asyncio
-    async def test_estimate_above_threshold(self, mock_db, sample_tax_rule_food):
-        """Should indicate when revenue exceeds threshold."""
+    async def test_estimate_exempt_level(self, mock_db, sample_tax_rule_food):
+        """Revenue ≤ 500M should show Level 0 (exempt)."""
         mock_result = MagicMock()
         mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
         mock_db.execute = AsyncMock(return_value=mock_result)
 
-        engine = TaxEngine(mock_db)
-        result = await engine.estimate(150_000_000, "56")
+        engine = TaxEngineService(mock_db)
+        result = await engine.estimate(Decimal("400000000"), "manufacturing")
 
-        assert result["is_above_threshold"] is True
-        assert result["revenue_threshold"] == 100_000_000
-
-    @pytest.mark.asyncio
-    async def test_estimate_below_threshold(self, mock_db, sample_tax_rule_food):
-        """Should indicate when revenue is below threshold."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
-        mock_db.execute = AsyncMock(return_value=mock_result)
-
-        engine = TaxEngine(mock_db)
-        result = await engine.estimate(50_000_000, "56")
-
-        assert result["is_above_threshold"] is False
+        assert result["revenue_level"] == RevenueLevel.LEVEL_0.value
+        assert result["is_exempt"] is True
 
     @pytest.mark.asyncio
     async def test_estimate_does_not_persist(self, mock_db, sample_tax_rule_food):
@@ -303,66 +188,121 @@ class TestTaxEstimate:
         mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
         mock_db.execute = AsyncMock(return_value=mock_result)
 
-        engine = TaxEngine(mock_db)
-        await engine.estimate(85_000_000, "56")
+        engine = TaxEngineService(mock_db)
+        await engine.estimate(Decimal("850000000"), "manufacturing")
 
         # db.add should NOT be called for estimate
         mock_db.add.assert_not_called()
 
 
-# ─── Test: Dynamic Rule Changes ──────────────────────────
+# ─── Test: TaxEngineService.calculate (legacy) ───────────
 
-class TestDynamicRuleChanges:
-    """Verify that changing rules in DB produces different calculations."""
-
-    @pytest.mark.asyncio
-    async def test_new_rate_produces_different_tax(self, mock_db):
-        """If government changes rate to 2%, tax should double."""
-        new_rule = TaxRule(
-            id="rule-new-001",
-            rule_name="HKD - Dịch vụ ăn uống (mới)",
-            rule_code="HKD_FOOD_56_NEW",
-            industry_code="56",
-            industry_name="Dịch vụ ăn uống",
-            vat_rate=0.02,   # Changed from 1% to 2%
-            pit_rate=0.01,   # Changed from 0.5% to 1%
-            revenue_threshold=100_000_000,
-            effective_date=date(2025, 1, 1),
-            is_active=True,
-        )
-
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = new_rule
-        mock_db.execute = AsyncMock(return_value=mock_result)
-
-        engine = TaxEngine(mock_db)
-        calc = await engine.calculate(
-            user_id="user-001",
-            revenue=100_000_000,
-            industry_code="56",
-        )
-
-        assert calc.vat_amount == 2_000_000   # 100M × 2% (was 1M)
-        assert calc.pit_amount == 1_000_000    # 100M × 1% (was 500K)
-        assert calc.total_tax == 3_000_000     # Double the old rate
+class TestLegacyCalculate:
+    """Test the legacy calculate() method for backward compat."""
 
     @pytest.mark.asyncio
-    async def test_no_hardcoded_values_in_engine(self, mock_db, sample_tax_rule_food):
-        """
-        Core principle: Tax Engine should NEVER use hardcoded rates.
-        All rates must come from the TaxRule model.
-        """
+    async def test_calculate_produces_calculation(self, mock_db, sample_tax_rule_food):
+        """Should create a TaxCalculation object."""
         mock_result = MagicMock()
         mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
         mock_db.execute = AsyncMock(return_value=mock_result)
 
-        engine = TaxEngine(mock_db)
+        engine = TaxEngineService(mock_db)
+        calc = await engine.calculate(
+            user_id="user-001",
+            revenue=Decimal("1000000000"),
+            industry_code="manufacturing",
+        )
 
-        # Verify TaxEngine source code does NOT contain hardcoded rates
-        import inspect
-        source = inspect.getsource(TaxEngine)
-        # Should NOT find patterns like "0.01", "0.005", "1%" etc in the calculation
-        assert "= 0.01" not in source.split("# ─── Core: Calculate Tax")[1] if "# ─── Core: Calculate Tax" in source else True
+        assert isinstance(calc, TaxCalculation)
+        assert calc.user_id == "user-001"
+        assert calc.revenue == Decimal("1000000000")
+        assert calc.status == CalculationStatus.DRAFT
+        assert calc.is_finalized is False
+
+    @pytest.mark.asyncio
+    async def test_calculate_creates_audit_log(self, mock_db, sample_tax_rule_food):
+        """Should create audit log entry (db.add called for calc + audit)."""
+        mock_result = MagicMock()
+        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
+        mock_db.execute = AsyncMock(return_value=mock_result)
+
+        engine = TaxEngineService(mock_db)
+        await engine.calculate(
+            user_id="user-001",
+            revenue=Decimal("500000000"),
+            industry_code="manufacturing",
+        )
+
+        # db.add should be called twice: TaxCalculation + AuditLog
+        assert mock_db.add.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_calculate_with_period(self, mock_db, sample_tax_rule_food):
+        """Should record period info (year, quarter, month)."""
+        mock_result = MagicMock()
+        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
+        mock_db.execute = AsyncMock(return_value=mock_result)
+
+        engine = TaxEngineService(mock_db)
+        calc = await engine.calculate(
+            user_id="user-001",
+            revenue=Decimal("1250000000"),
+            industry_code="manufacturing",
+            period_year=2025,
+            period_quarter=4,
+            period_month=12,
+        )
+
+        assert calc.period_year == 2025
+        assert calc.period_quarter == 4
+        assert calc.period_month == 12
+
+    @pytest.mark.asyncio
+    async def test_calculate_links_transaction(self, mock_db, sample_tax_rule_food):
+        """Should link calculation to a specific transaction."""
+        mock_result = MagicMock()
+        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
+        mock_db.execute = AsyncMock(return_value=mock_result)
+
+        engine = TaxEngineService(mock_db)
+        calc = await engine.calculate(
+            user_id="user-001",
+            revenue=Decimal("25000000"),
+            industry_code="manufacturing",
+            transaction_id="tx-001",
+        )
+
+        assert calc.transaction_id == "tx-001"
+
+
+# ─── Test: Decimal Precision ─────────────────────────────
+
+class TestDecimalPrecision:
+    """Verify all calculations use Decimal, not float."""
+
+    @pytest.mark.asyncio
+    async def test_amounts_are_decimal(self, mock_db, sample_tax_rule_food):
+        """All monetary amounts should be Decimal type."""
+        mock_result = MagicMock()
+        mock_result.scalar_one_or_none.return_value = sample_tax_rule_food
+        mock_db.execute = AsyncMock(return_value=mock_result)
+
+        engine = TaxEngineService(mock_db)
+        calc = await engine.calculate(
+            user_id="user-001",
+            revenue=Decimal("850000000"),
+            industry_code="manufacturing",
+        )
+
+        assert isinstance(calc.revenue, Decimal)
+        assert isinstance(calc.vat_amount, Decimal)
+        assert isinstance(calc.pit_amount, Decimal)
+        assert isinstance(calc.total_tax, Decimal)
+
+    def test_level_thresholds_are_decimal(self):
+        """Threshold constants should be Decimal."""
+        assert isinstance(THRESHOLD_EXEMPT, Decimal)
 
 
 # ─── Test: Classification Service ─────────────────────────

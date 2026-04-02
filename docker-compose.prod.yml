@@ -1,25 +1,23 @@
-# ╔══════════════════════════════════════════════════════════════╗
-# ║  LUMINA FINANCE — Production Docker Compose                ║
-# ║  Dùng cho: VPS self-hosted (DigitalOcean, Vultr, AWS...)  ║
-# ║  Chạy: docker compose -f docker-compose.prod.yml up -d    ║
-# ╚══════════════════════════════════════════════════════════════╝
+# RevTax — Production Docker Compose
+# Dùng cho: VPS self-hosted (DigitalOcean, Vultr, AWS...)
+# Chạy: docker compose -f docker-compose.prod.yml up -d
 
 services:
   # ─── PostgreSQL ──────────────────────────────────────────
   db:
     image: postgres:16-alpine
-    container_name: lumina_db
+    container_name: revtax_db
     restart: always
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-lumina_finance}
-      POSTGRES_USER: ${POSTGRES_USER:-lumina}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lumina_secret_prod}
+      POSTGRES_DB: ${POSTGRES_DB:-revtax}
+      POSTGRES_USER: ${POSTGRES_USER:-revtax}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-revtax_secret_prod}
     ports:
       - "127.0.0.1:5432:5432"  # Only localhost access
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lumina}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-revtax}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -27,7 +25,7 @@ services:
   # ─── Redis ───────────────────────────────────────────────
   redis:
     image: redis:7-alpine
-    container_name: lumina_redis
+    container_name: revtax_redis
     restart: always
     ports:
       - "127.0.0.1:6379:6379"
@@ -42,7 +40,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: lumina_api
+    container_name: revtax_api
     restart: always
     ports:
       - "8000:8000"
@@ -50,7 +48,7 @@ services:
       - .env.prod
     environment:
       - PORT=8000
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-lumina}:${POSTGRES_PASSWORD:-lumina_secret_prod}@db:5432/${POSTGRES_DB:-lumina_finance}
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-revtax}:${POSTGRES_PASSWORD:-revtax_secret_prod}@db:5432/${POSTGRES_DB:-revtax}
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/1
     depends_on:
@@ -64,12 +62,12 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: lumina_worker
+    container_name: revtax_worker
     restart: always
     env_file:
       - .env.prod
     environment:
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-lumina}:${POSTGRES_PASSWORD:-lumina_secret_prod}@db:5432/${POSTGRES_DB:-lumina_finance}
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-revtax}:${POSTGRES_PASSWORD:-revtax_secret_prod}@db:5432/${POSTGRES_DB:-revtax}
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/1
     depends_on:

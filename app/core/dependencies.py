@@ -1,5 +1,5 @@
 """
-Lumina Finance Backend — FastAPI Dependencies (DI)
+RevTax Backend — FastAPI Dependencies (DI)
 """
 from fastapi import Depends, Header
 from fastapi.security import OAuth2PasswordBearer

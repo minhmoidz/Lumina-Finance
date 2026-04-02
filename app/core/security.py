@@ -1,5 +1,5 @@
 """
-Lumina Finance Backend — Security (JWT + Password Hashing)
+RevTax Backend — Security (JWT + Password Hashing)
 """
 from datetime import datetime, timedelta, timezone
 from typing import Optional

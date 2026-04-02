@@ -1,5 +1,5 @@
 """
-Lumina Finance Backend — Custom Exception Classes
+RevTax Backend — Custom Exception Classes
 """
 from fastapi import HTTPException, status
 

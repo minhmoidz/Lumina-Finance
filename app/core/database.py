@@ -1,5 +1,5 @@
 """
-Lumina Finance Backend — Async Database Engine (SQLAlchemy 2.0)
+RevTax Backend — Async Database Engine (SQLAlchemy 2.0)
 """
 from sqlalchemy.ext.asyncio import (
     AsyncSession,

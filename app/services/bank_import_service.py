@@ -1,11 +1,6 @@
 """
-╔══════════════════════════════════════════════════════════════╗
-║  BANK IMPORT SERVICE — CSV parsing & normalization          ║
-║  ─────────────────────────────────────────────               ║
-║  Parses CSV bank statements into raw transactions           ║
-║  Normalizes descriptions, amounts, dates                    ║
-║  Applies basic rule-based classification                    ║
-╚══════════════════════════════════════════════════════════════╝
+Bank Import Service — CSV parsing & normalization.
+Parses bank statement CSV files (VCB, TCB, Generic) into classified transactions.
 """
 import io
 import csv

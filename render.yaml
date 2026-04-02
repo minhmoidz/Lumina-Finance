@@ -1,26 +1,23 @@
-# ╔══════════════════════════════════════════════════════════════╗
-# ║  RENDER.COM — Infrastructure as Code                      ║
-# ║  Push repo lên GitHub → Render tự đọc file này            ║
-# ║  và tạo tất cả services tự động                           ║
-# ╚══════════════════════════════════════════════════════════════╝
+# RENDER.COM — Infrastructure as Code
+# Push repo lên GitHub → Render tự đọc file này và tạo tất cả services tự động
 
 databases:
-  - name: lumina-db
+  - name: revtax-db
     plan: free
-    databaseName: lumina_finance
-    user: lumina
+    databaseName: revtax
+    user: revtax
     ipAllowList: []
 
 services:
   - type: web
-    name: lumina-api
+    name: revtax-api
     runtime: docker
     dockerfilePath: ./Dockerfile
     plan: free
     healthCheckPath: /health
     envVars:
       - key: APP_NAME
-        value: lumina-finance-api
+        value: revtax-api
       - key: DEBUG
         value: "false"
       - key: SECRET_KEY
@@ -29,14 +26,14 @@ services:
         generateValue: true
       - key: DATABASE_URL
         fromDatabase:
-          name: lumina-db
+          name: revtax-db
           property: connectionString
       - key: ALLOWED_ORIGINS
         value: "*"
       - key: GEMINI_API_KEY
         sync: false  # Set manually in dashboard
       - key: APP_BASE_URL
-        value: https://lumina-api.onrender.com
+        value: https://revtax-api.onrender.com
       - key: SEPAY_API_KEY
         sync: false
       - key: CASSO_API_KEY

@@ -1,9 +1,8 @@
 """
-Common Schemas — Shared response models for API consistency
+Common Schemas — Shared response models for API consistency.
 """
 from typing import Optional, Generic, TypeVar
 from pydantic import BaseModel
-from datetime import datetime
 
 T = TypeVar("T")
 
@@ -23,16 +22,3 @@ class PaginatedResponse(BaseModel, Generic[T]):
     page: int
     page_size: int
     total_pages: int
-
-
-class PaginationParams(BaseModel):
-    page: int = 1
-    page_size: int = 20
-
-
-class ErrorResponse(BaseModel):
-    """Error response format."""
-    success: bool = False
-    message: str
-    error_code: str
-    details: Optional[dict] = None

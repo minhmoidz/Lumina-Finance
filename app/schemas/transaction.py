@@ -102,15 +102,19 @@ class TransactionResponse(BaseModel):
     category: TransactionCategoryEnum
     category_label: str
     payment_method: PaymentMethodEnum
-    transaction_date: str
+    transaction_date: datetime
     note: Optional[str]
     receipt_url: Optional[str]
     source: str
     bank_reference: Optional[str]
-    created_at: str
-    confirmed_at: Optional[str]
+    created_at: datetime
+    confirmed_at: Optional[datetime]
 
-    model_config = {"from_attributes": True}
+    model_config = {
+        "from_attributes": True,
+        "json_encoders": {datetime: lambda v: v.isoformat() if v else None},
+    }
+
 
 
 class TransactionSummary(BaseModel):

@@ -10,7 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.transaction import Transaction, TransactionType, TransactionStatus
 from app.models.bank_account import BankAccount
 from app.models.business_profile import BusinessProfile
-from app.services.tax_engine import TaxEngine
+from app.models.user import User
+from app.services.tax_engine import TaxEngineService
 
 
 class DashboardService:
@@ -18,33 +19,67 @@ class DashboardService:
         self.db = db
 
     async def get_dashboard_data(self, user_id: str, year: int = None) -> dict:
-        """Build full dashboard payload matching Flutter DashboardScreen."""
+        """Build full dashboard payload. Always includes onboarding_status for app routing."""
         year = year or datetime.now().year
 
-        # Get business profile
+        # 0. User + onboarding state
+        user = await self.db.get(User, user_id)
+        onboarding_completed = user.onboarding_completed if user else False
+        onboarding_step = user.onboarding_step if user else 0
+
+        # 1. Business profile (eager-loads active_tax_rule)
         profile = (await self.db.execute(
             select(BusinessProfile).where(BusinessProfile.user_id == user_id)
         )).scalar_one_or_none()
 
-        industry_code = profile.industry_code if profile else "56"
+        industry_code = profile.industry_code if profile else "99"
         tax_threshold = float(profile.tax_threshold) if profile else 500_000_000
 
-        # 1. Tax summary
+        # Build business profile payload
+        rule = profile.active_tax_rule if profile else None
+        business_profile_data = None
+        if profile:
+            business_profile_data = {
+                "business_name": profile.business_name,
+                "industry_code": profile.industry_code,
+                "industry_name": profile.industry_name,
+                "tax_id": profile.tax_id,
+                "city": profile.city,
+                "tier": profile.tier,
+                "active_tax_rule": {
+                    "rule_code": rule.rule_code,
+                    "rule_name": rule.rule_name,
+                    "vat_rate": float(rule.vat_rate),
+                    "pit_rate": float(rule.pit_rate),
+                    "vat_display": f"{float(rule.vat_rate)*100:.0f}%",
+                    "pit_display": f"{float(rule.pit_rate)*100:.1f}%",
+                    "tax_threshold": float(rule.exempt_threshold),
+                    "legal_reference": rule.legal_reference,
+                } if rule else None,
+            }
+
+        # 2. Tax summary
         tax_summary = await self._build_tax_summary(user_id, year, industry_code, tax_threshold)
 
-        # 2. Monthly revenue (last 6 months)
+        # 3. Monthly revenue (last 6 months)
         monthly_revenue = await self._get_monthly_revenue(user_id, year)
 
-        # 3. Recent transactions
+        # 4. Recent transactions
         recent_txns = await self._get_recent_transactions(user_id, limit=5)
 
-        # 4. Unconfirmed count
+        # 5. Unconfirmed count
         unconfirmed = await self._count_unconfirmed(user_id)
 
-        # 5. Linked bank accounts
+        # 6. Linked bank accounts
         accounts = await self._get_bank_accounts(user_id)
 
         return {
+            # Onboarding — App dùng để biết hiển màn nào
+            "onboarding_completed": onboarding_completed,
+            "onboarding_step": onboarding_step,
+            # Business profile + thuế suất đang áp
+            "business_profile": business_profile_data,
+            # Finance data
             "tax_summary": tax_summary,
             "monthly_revenue": monthly_revenue,
             "recent_transactions": recent_txns,
@@ -83,7 +118,7 @@ class DashboardService:
         profit = annual_revenue - annual_expense
 
         # Tax estimation using dynamic engine
-        tax_engine = TaxEngine(self.db)
+        tax_engine = TaxEngineService(self.db)
         try:
             estimate = await tax_engine.estimate(annual_revenue, industry_code)
         except Exception:
@@ -163,7 +198,22 @@ class DashboardService:
             .order_by(Transaction.transaction_date.desc())
             .limit(limit)
         )
-        return list(result.scalars().all())
+        txns = result.scalars().all()
+        return [
+            {
+                "id": str(t.id),
+                "description": t.description,
+                "amount": float(t.amount),
+                "type": t.type.value if hasattr(t.type, 'value') else str(t.type),
+                "status": t.status.value if hasattr(t.status, 'value') else str(t.status),
+                "transaction_date": t.transaction_date.isoformat() if t.transaction_date else None,
+                "category_label": t.category_label,
+                "note": t.note,
+                "payment_method": t.payment_method,
+                "receipt_url": t.receipt_url,
+            }
+            for t in txns
+        ]
 
     async def _count_unconfirmed(self, user_id: str) -> int:
         result = await self.db.execute(
@@ -186,4 +236,17 @@ class DashboardService:
                 and_(BankAccount.user_id == user_id, BankAccount.is_active == True)  # noqa: E712
             )
         )
-        return list(result.scalars().all())
+        accounts = result.scalars().all()
+        return [
+            {
+                "id": str(a.id),
+                "bank_name": a.bank_name,
+                "bank_code": a.bank_code,
+                "account_number": f"****{a.account_number[-4:]}" if a.account_number and len(a.account_number) > 4 else a.account_number,
+                "account_name": a.account_name,
+                "webhook_provider": a.webhook_provider,
+                "is_active": a.is_active,
+                "current_balance": float(a.current_balance) if a.current_balance else 0.0,
+            }
+            for a in accounts
+        ]

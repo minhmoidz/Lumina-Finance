@@ -1,11 +1,7 @@
 """
-╔══════════════════════════════════════════════════════════════╗
-║  LEDGER SERVICE — Automatic accounting book generation      ║
-║  ─────────────────────────────────────────────               ║
-║  Generates S1 (Revenue), S6 (Cash), S7 (Bank) entries      ║
-║  when transactions are confirmed.                           ║
-║  Per Thông tư 88/2021/TT-BTC                               ║
-╚══════════════════════════════════════════════════════════════╝
+Ledger Service — Automatic accounting book generation.
+Generates S1 (Revenue), S6 (Cash), S7 (Bank) ledger entries
+when transactions are confirmed, per Thông tư 88/2021/TT-BTC.
 """
 from datetime import datetime
 
